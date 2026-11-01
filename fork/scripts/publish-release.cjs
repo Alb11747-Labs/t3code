@@ -3,6 +3,7 @@ const { createHash } = require("node:crypto");
 const { readFileSync, readdirSync, statSync } = require("node:fs");
 const path = require("node:path");
 const { compareVersions, nightlyVersion } = require("./release-notes.cjs");
+const { hasReleaseChanges } = require("./release-changes.cjs");
 
 function releaseAssets(directory, version) {
   const files = readdirSync(directory).filter(
@@ -18,9 +19,6 @@ function releaseAssets(directory, version) {
     "SHA256SUMS",
     `t3-${version}-linux-x64.tar.gz`,
     `t3-${version}-win32-x64.zip`,
-    `t3-${version}-darwin-arm64.tar.gz`,
-    `t3-${version}-linux-arm64.tar.gz`,
-    `t3-${version}-win32-arm64.zip`,
   ];
   for (const name of required) {
     if (!files.includes(name)) throw new Error(`Missing release asset: ${name}`);
@@ -76,11 +74,7 @@ function publish({
     const main = api(`repos/${repository}/commits/main`).sha;
     if (main !== sha) {
       const diff = api(`repos/${repository}/compare/${sha}...${main}`);
-      if (
-        diff.status !== "ahead" ||
-        diff.files.length >= 300 ||
-        diff.files.some((file) => !/^fork\/[^/]+\.md$/.test(file.filename))
-      ) {
+      if (diff.status !== "ahead" || diff.files.length >= 300 || hasReleaseChanges(diff.files)) {
         throw new Error(
           "Main changed during the build; rebuild the current source instead of publishing stale code.",
         );

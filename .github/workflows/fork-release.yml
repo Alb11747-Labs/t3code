@@ -11,14 +11,14 @@ name: Fork release
 # signs builds with upstream's credentials. It is disabled in this fork; this
 # workflow reuses only its desktop packaging job, release-desktop.yml, which
 # skips signing when the signing secrets are absent.
+#
+# Releases start only by hand or from a Fork sync promotion, never from a push:
+# agents push finished work to main as they go, and each release means an
+# install and a restart of every running thread, so a person or coordinator
+# starts one release once a batch of work is done:
+#   gh workflow run fork-release.yml -R Alb11747/t3code --ref main
 
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - ".github/workflows/**"
-      - ".github/actions/**"
-      - "fork/**"
   workflow_dispatch:
     inputs:
       blocked_run_id:
@@ -29,12 +29,10 @@ on:
         type: boolean
         default: true
 
-# A newer push cancels the older run, even mid-build: agents often push several
-# fixes in a row, and building every one got the fork's Actions frozen
-# (October 2026).
+# A newer release run cancels the older one, even mid-build, so only the
+# latest main ships.
 concurrency:
-  # Labs pushes skip releases and must not cancel a manual fallback build.
-  group: ${{ github.repository == 'Alb11747-Labs/t3code' && github.event_name != 'workflow_dispatch' && 'fork-release-ignored' || 'fork-release' }}
+  group: fork-release
   cancel-in-progress: true
 
 permissions:
@@ -43,25 +41,18 @@ permissions:
   contents: read
 
 jobs:
-  # The fork-release-delay environment (repository settings) has a 15-minute
-  # wait timer, so a burst of pushes cancels itself here before any runner
-  # starts and only the last push builds. It is short because a fork push is a
-  # change wanted soon; upstream syncs settle in fork-sync.yml instead. Without
-  # the environment there is no wait.
-  #
-  # It also disables upstream workflows that a sync or push added: they need
+  # It disables upstream workflows that a sync or push added: they need
   # upstream's runners or credentials, or automate upstream's issues, and stay
   # active until disabled. Sync promotion also does this for CI-only syncs.
   #
-  # It checks the job budget too, rather than a separate job: a push blocked by
+  # It checks the job budget too, rather than a separate job: a run blocked by
   # the budget then costs one job, which lets an exhausted budget recover
   # sooner.
   settle:
-    name: Wait for pushes to settle
+    name: Check what changed
     if: github.repository == 'Alb11747/t3code'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: fork-release-delay
     permissions:
       actions: write
       contents: read
@@ -90,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           last=$(gh release list --exclude-drafts --limit 100 --json tagName,publishedAt \
-            --jq 'sort_by(.publishedAt) | last | .tagName // ""')
+            --jq 'map(select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]+\\.[0-9]+\\.fork(\\.[0-9]+)?$"))) | sort_by(.publishedAt) | last | .tagName // ""')
           release=true
           if [[ -n $last ]]; then
             git init --quiet
@@ -261,14 +252,45 @@ jobs:
       repository: Alb11747/t3code
       ref: ${{ needs.preflight.outputs.sha }}
 
+  # Local validation skips oxlint for ChatView.tsx (oxc-project/oxc#30737: its
+  # React Compiler rules need ~6 GiB). When that validation replaces the
+  # checks, lint the file here so a release never ships it unlinted. Remove
+  # together with the local skip.
+  chatview_lint:
+    name: Lint ChatView.tsx (skipped locally)
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.checked == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: Alb11747/t3code
+          ref: ${{ needs.preflight.outputs.sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - uses: voidzero-dev/setup-vp@v1
+        with:
+          node-version-file: package.json
+          cache: true
+          run-install: true
+
+      - name: Lint ChatView.tsx
+        run: vp lint apps/web/src/components/ChatView.tsx
+
   # Builds wait for the checks so a failing commit doesn't also spend the
   # desktop builds. Checks skipped because they already passed count as
   # passed; GitHub would otherwise skip every job that depends on them, so
   # the jobs below test results explicitly.
   build_bundle:
     name: Build JS bundle
-    needs: [preflight, checks]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.checks.result == 'success' || (needs.checks.result == 'skipped' && needs.preflight.outputs.checked == 'true')) }}
+    needs: [preflight, checks, chatview_lint]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.checks.result == 'success' || (needs.checks.result == 'skipped' && needs.preflight.outputs.checked == 'true' && needs.chatview_lint.result == 'success')) }}
     runs-on: ${{ github.repository == 'Alb11747/t3code' && 'ubuntu-24.04' || vars.FORK_RELEASE_LINUX_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: 45
     # T3 Connect needs upstream's Clerk/relay deployment. These optional
@@ -307,6 +329,15 @@ jobs:
 
       - name: Build JS bundle
         run: vp run build:desktop
+
+      # Upload only the expected hidden file, without opting all build outputs into hidden uploads.
+      - name: Stage web asset manifest
+        shell: bash
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
 
       - uses: actions/upload-artifact@v7
         with:
